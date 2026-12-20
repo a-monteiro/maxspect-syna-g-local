@@ -32,8 +32,9 @@ Status: **experimental but live-tested**. Read/status support is broad; writes a
 - APK-derived spectrum/CCT presets:
   - 12K / 16K / 20K anchors
   - Royal Actinic 420, Sky Blue, Abyss Blue, Aquamarine, Cyan Actinic, Vanuatu Green, Fiji Pink, Hawaii Purple
-- Automatic schedule sensors with decoded points.
-- Schedule backup/restore services and per-controller buttons.
+- Automatic schedule sensors with decoded points, plus a **Scheduled output** sensor (what the schedule drives right now).
+- `apply_schedule` service: validated, verified schedule writes with automatic pre-write backup.
+- Schedule backup history (last 10 per controller, keyed by serial number) with restore by index.
 - Explicit action buttons:
   - resume automatic schedule
   - manual all channels off
@@ -95,8 +96,22 @@ Entity IDs depend on Home Assistant's entity registry, but each configured contr
 ### Light
 
 - Main controller light entity.
-- `turn_on`: resumes automatic/lunar schedule.
+- `turn_on`: resumes automatic/lunar schedule. Skipped (no write) when the controller is already in automatic mode (`MODE=1`), so scenes, groups and voice assistants do not keep re-sending it. The **resume automatic schedule** button always writes.
 - `turn_off`: safe no-op/refresh by design; use the explicit all-off button or service if you really want manual zero output.
+- Attributes include `value_source` and `scheduled_output` (see below).
+
+### `value_source`: are the channel values live?
+
+The controller reports `channel_1..6` as its *manual* setpoint. They are the real LED output only in manual mode. In automatic mode (`MODE=1`) the schedule drives the LEDs and the channel values are stale.
+
+Channel sensors, the `channels` sensor, the manual channel numbers and the light carry a `value_source` attribute:
+
+- `live_manual_output` — `MODE != 1`; channel values are the actual output.
+- `manual_setpoint_not_live` — `MODE = 1`; channel values are the stored manual setpoint, not what the LEDs show. Use **Scheduled output** instead.
+
+Writing a manual channel while in automatic mode switches the controller to manual (device behaviour).
+
+The **Scheduled output** sensor (and the light's `scheduled_output` attribute) is the schedule linearly interpolated at the controller clock, wrapping around midnight, e.g. `PB=50, Blue=50, RB+CW=46, Green=0, Warm White=0, Red=0`; attributes hold `channel_1..6`. It does not include the internal lunar output.
 
 ### Numbers
 
@@ -126,8 +141,9 @@ Lunar sliders:
 ### Sensors
 
 - Mode
-- Lighting phase
-- Channel percentages
+- Lighting phase (`manual_on`, `manual_off`, `auto_daylight`, `auto_lunar`, `auto_off`, `auto`)
+- Channel percentages (with `value_source`)
+- Scheduled output
 - Automatic schedule summary and points
 - Lunar enabled
 - Lunar cycle day
@@ -170,25 +186,60 @@ Omit `device` to apply to all configured controllers.
 
 ### `maxspect_syna_g_local.backup_schedule`
 
-Persist the current raw automatic schedule block for one device or all configured devices.
+Read the current raw automatic schedule block fresh from the device and add it to the backup history.
 
 ```yaml
 service: maxspect_syna_g_local.backup_schedule
 data:
   device: aquarium-light-1
+  label: before winter photoperiod   # optional
 ```
+
+Backups are stored in Home Assistant's `.storage/maxspect_syna_g_local_schedule_backups`, keyed by controller serial number (host if the serial is unknown), so a DHCP address change does not lose them. Each controller keeps the last 10 backups, newest first, each with `backed_up_at`, `label`, `host`, `serial_number`, `auto` (raw hex), `header`, `points` and `summary`. Older single-slot backups are migrated automatically.
 
 ### `maxspect_syna_g_local.restore_schedule`
 
-Restore the last backed-up raw automatic schedule block.
+Restore a backed-up raw automatic schedule block.
 
 ```yaml
 service: maxspect_syna_g_local.restore_schedule
 data:
   device: aquarium-light-1
+  index: 0   # optional, 0 = newest backup
 ```
 
+The backup's serial number must match the device. Without `device`, controllers that have no backup are skipped. Failures on several devices are reported together in one error.
+
 This writes configuration back to the light. Use deliberately.
+
+### `maxspect_syna_g_local.apply_schedule`
+
+Write a new automatic schedule.
+
+```yaml
+service: maxspect_syna_g_local.apply_schedule
+data:
+  device: aquarium-light-1     # optional; omitted = every controller, one at a time
+  backup_first: true           # default true
+  resume_auto: true            # default true
+  points:
+    - {time: "12:00", channel_1: 0,  channel_2: 0,  channel_3: 0,  channel_4: 0, channel_5: 0, channel_6: 0}
+    - {time: "12:30", channel_1: 50, channel_2: 50, channel_3: 46, channel_4: 0, channel_5: 0, channel_6: 0}
+    - {time: "18:30", channel_1: 50, channel_2: 50, channel_3: 46, channel_4: 0, channel_5: 0, channel_6: 0}
+    - {time: "19:00", channel_1: 0,  channel_2: 0,  channel_3: 0,  channel_4: 0, channel_5: 0, channel_6: 0}
+```
+
+Channels: 1 Purplish Blue, 2 Pool Blue, 3 Royal Blue + Cool White, 4 Green, 5 Warm White, 6 Red (0-100). Points use the same format as the schedule sensor's `points` attribute. Times must be strictly increasing (2-28 points).
+
+For each device, in order:
+
+1. Points are validated before any device is touched; bad input fails the whole call.
+2. The live schedule is read; its header byte is preserved (the write is refused if it cannot be read).
+3. If `backup_first`, the current schedule is saved with label `pre-apply_schedule`.
+4. The schedule is written and read back. If the readback does not match exactly, the service fails, names the device and does not continue to the next device.
+5. If `resume_auto` and the controller is not in automatic mode, `MODE=1` is written and verified.
+
+Call it with `response_variable` to get the per-device result (`device`, `serial_number`, `header`, `backup_saved`, `verified`, `resumed_auto`, `mode`).
 
 ### `maxspect_syna_g_local.apply_lunar_config`
 
@@ -243,7 +294,11 @@ This integration intentionally avoids surprising aquarium light changes.
 - Schedule restore writes the exact raw backed-up schedule block, not a reconstructed approximation.
 - Lunar updates modify only known lunar bytes and preserve unknown extension bytes.
 - Spectrum presets are explicit manual channel writes derived from the official APK table.
-- Every write requires a device ACK and then refreshes status.
+- Every write requires a device ACK and then refreshes status. Writes are logged at info level with the device name and the updated keys.
+- All device I/O for a controller (polls and writes) is serialised, so writes do not race the poller.
+- A failed poll keeps the last good values for up to 2 consecutive failures before entities go unavailable. A failed readback after a write keeps the previous values and schedules a refresh.
+- Lunar changes read the extension block fresh and write it back in one locked step, so changes made in the phone app are not reverted from a stale cache.
+- Bad input raises a validation error; device communication failures raise a Home Assistant error.
 
 ## Protocol notes
 
@@ -281,6 +336,8 @@ If a controller is unavailable:
 ```bash
 python3 -m compileall -q custom_components scripts tests
 python3 -m pytest -q
+# Home Assistant layer tests need pytest-homeassistant-custom-component:
+python3 -m pytest -q -o asyncio_mode=auto tests
 python3 scripts/probe_maxspect.py <device-ip-or-hostname>
 ```
 

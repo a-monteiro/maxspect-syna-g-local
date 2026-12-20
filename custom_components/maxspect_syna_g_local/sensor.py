@@ -8,13 +8,12 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE
+from homeassistant.const import PERCENTAGE, EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import MaxspectCoordinator
+from . import MaxspectCoordinator, channels_summary, scheduled_output, value_source
 from .const import DOMAIN
 from .gagent import CHANNEL_LABELS, CHANNEL_LABELS_SHORT, CHANNEL_NAMES
 
@@ -28,6 +27,7 @@ class SensorDescription:
     native_unit_of_measurement: str | None = None
     entity_category: EntityCategory | None = None
     enabled_default: bool = True
+    attributes: Callable[[Any], dict[str, Any] | None] | None = None
 
 
 def _decoded(key: str, default: Any = None) -> Callable[[Any], Any]:
@@ -42,6 +42,39 @@ def _channels_summary(d: Any) -> str | None:
     return ", ".join(f"{CHANNEL_LABELS_SHORT[name]}={decoded[name]}" for name in CHANNEL_NAMES)
 
 
+LIGHTING_PHASE_ICONS = {
+    "auto_daylight": "mdi:white-balance-sunny",
+    "auto_lunar": "mdi:weather-night",
+    "auto_off": "mdi:lightbulb-off-outline",
+    "auto": "mdi:calendar-clock",
+    "manual_on": "mdi:lightbulb-on-outline",
+    "manual_off": "mdi:lightbulb-off",
+}
+
+
+def _value_source_attrs(d: Any) -> dict[str, Any]:
+    return {"value_source": value_source(d.decoded_data)}
+
+
+def _scheduled_output_value(d: Any) -> str | None:
+    return channels_summary(scheduled_output(d.decoded_data))
+
+
+def _scheduled_output_attrs(d: Any) -> dict[str, Any] | None:
+    output = scheduled_output(d.decoded_data)
+    decoded = d.decoded_data or {}
+    return {
+        **(output or {}),
+        "device_time": decoded.get("device_time"),
+        "mode": decoded.get("MODE"),
+    }
+
+
+def _schedule_attrs(d: Any) -> dict[str, Any]:
+    decoded = d.decoded_data or {}
+    return {"points": decoded.get("schedule_points", []), "schedule_header": decoded.get("schedule_header")}
+
+
 SENSORS: list[SensorDescription] = [
     SensorDescription("mode", "mode", _decoded("MODE"), icon="mdi:tune"),
     SensorDescription("lighting phase", "lighting_phase", _decoded("lighting_phase"), icon="mdi:weather-night"),
@@ -49,8 +82,9 @@ SENSORS: list[SensorDescription] = [
     SensorDescription("lunar enabled", "lunar_enabled", _decoded("lunar_enabled"), icon="mdi:moon-full"),
     SensorDescription("lunar high channels", "lunar_high_channels", lambda d: ", ".join(str(v) for v in ((d.decoded_data or {}).get("lunar_high_channels") or [])) or None, icon="mdi:brightness-7"),
     SensorDescription("lunar low channels", "lunar_low_channels", lambda d: ", ".join(str(v) for v in ((d.decoded_data or {}).get("lunar_low_channels") or [])) or None, icon="mdi:brightness-2"),
-    SensorDescription("channels", "channels", _channels_summary, icon="mdi:lightbulb-multiple"),
-    SensorDescription("schedule", "schedule", _decoded("schedule_summary"), icon="mdi:calendar-clock"),
+    SensorDescription("channels", "channels", _channels_summary, icon="mdi:lightbulb-multiple", attributes=_value_source_attrs),
+    SensorDescription("schedule", "schedule", _decoded("schedule_summary"), icon="mdi:calendar-clock", attributes=_schedule_attrs),
+    SensorDescription("Scheduled output", "scheduled_output", _scheduled_output_value, icon="mdi:chart-bell-curve", attributes=_scheduled_output_attrs),
     SensorDescription("device time", "device_time", _decoded("device_time"), icon="mdi:clock-outline"),
     SensorDescription("serial number", "serial_number", _decoded("serial_number"), icon="mdi:identifier", entity_category=EntityCategory.DIAGNOSTIC),
     *[
@@ -60,6 +94,7 @@ SENSORS: list[SensorDescription] = [
             _decoded(f"channel_{idx}"),
             icon="mdi:brightness-percent",
             native_unit_of_measurement=PERCENTAGE,
+            attributes=_value_source_attrs,
         )
         for idx in range(1, 7)
     ],
@@ -110,10 +145,17 @@ class MaxspectDiagnosticSensor(CoordinatorEntity[MaxspectCoordinator], SensorEnt
         return self.description.getter(self.coordinator.data)
 
     @property
+    def icon(self) -> str | None:
+        if self.description.key == "lighting_phase" and self.coordinator.data is not None:
+            phase = (self.coordinator.data.decoded_data or {}).get("lighting_phase")
+            return LIGHTING_PHASE_ICONS.get(phase, self.description.icon)
+        return self.description.icon
+
+    @property
     def extra_state_attributes(self):
-        if self.description.key != "schedule" or self.coordinator.data is None:
+        if self.description.attributes is None or self.coordinator.data is None:
             return None
-        return {"points": (self.coordinator.data.decoded_data or {}).get("schedule_points", [])}
+        return self.description.attributes(self.coordinator.data)
 
     @property
     def device_info(self):

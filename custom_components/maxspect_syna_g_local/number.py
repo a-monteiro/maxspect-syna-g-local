@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import MaxspectCoordinator
+from . import MaxspectCoordinator, value_source
 from .const import DOMAIN
 from .gagent import CHANNEL_LABELS, CHANNEL_NAMES
 
@@ -30,6 +30,7 @@ class ControlNumberDescription:
     native_min_value: int = 0
     native_max_value: int = 100
     native_unit_of_measurement: str | None = PERCENTAGE
+    manual_channel: bool = False
 
 
 def _decoded_int(key: str) -> Callable[[dict[str, Any]], int | None]:
@@ -48,34 +49,22 @@ def _lunar_list_value(key: str, index: int) -> Callable[[dict[str, Any]], int | 
     return getter
 
 
-def _replace_lunar_value(values: list[int] | None, index: int, value: int) -> list[int]:
-    current = list(values or [0, 0, 0])
-    while len(current) < 3:
-        current.append(0)
-    current[index] = value
-    return current[:3]
-
-
 def _set_manual_channel(channel: str) -> Callable[[MaxspectCoordinator, int], Any]:
     return lambda coordinator, value: coordinator.async_set_channel(channel, value)
 
 
 def _set_lunar_high(index: int) -> Callable[[MaxspectCoordinator, int], Any]:
     async def setter(coordinator: MaxspectCoordinator, value: int) -> None:
-        decoded = (coordinator.data.decoded_data if coordinator.data else {}) or {}
-        await coordinator.async_apply_lunar_config(
-            high_channels=_replace_lunar_value(decoded.get("lunar_high_channels"), index, value)
-        )
+        # Patched against a fresh read inside the coordinator's I/O lock.
+        await coordinator.async_apply_lunar_config(high_channel_patch=(index, value))
 
     return setter
 
 
 def _set_lunar_low(index: int) -> Callable[[MaxspectCoordinator, int], Any]:
     async def setter(coordinator: MaxspectCoordinator, value: int) -> None:
-        decoded = (coordinator.data.decoded_data if coordinator.data else {}) or {}
-        await coordinator.async_apply_lunar_config(
-            low_channels=_replace_lunar_value(decoded.get("lunar_low_channels"), index, value)
-        )
+        # Patched against a fresh read inside the coordinator's I/O lock.
+        await coordinator.async_apply_lunar_config(low_channel_patch=(index, value))
 
     return setter
 
@@ -87,6 +76,7 @@ NUMBERS: tuple[ControlNumberDescription, ...] = (
             label=f"{CHANNEL_LABELS[name]} channel",
             value=_decoded_int(name),
             set_value=_set_manual_channel(name),
+            manual_channel=True,
         )
         for name in CHANNEL_NAMES
     ),
@@ -157,6 +147,12 @@ class MaxspectControlNumber(CoordinatorEntity[MaxspectCoordinator], NumberEntity
         """Set this numeric control."""
 
         await self.description.set_value(self.coordinator, round(value))
+
+    @property
+    def extra_state_attributes(self):
+        if not self.description.manual_channel or self.coordinator.data is None:
+            return None
+        return {"value_source": value_source(self.coordinator.data.decoded_data)}
 
     @property
     def device_info(self):

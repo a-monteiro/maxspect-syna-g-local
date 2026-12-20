@@ -72,7 +72,9 @@ apply_manual_preset:
 
 backup_schedule:
   name: Backup automatic schedule
-  description: Persist the current raw automatic schedule block for one or all Maxspect Syna-G controllers.
+  description: >-
+    Read the current raw automatic schedule block fresh from one or all Maxspect Syna-G controllers and
+    add it to the backup history (last 10 per controller, newest first, keyed by serial number).
   fields:
     device:
       name: Device
@@ -81,18 +83,37 @@ backup_schedule:
       example: aquarium-light-1
       selector:
         text:
+    label:
+      name: Label
+      description: Optional label stored with the backup.
+      required: false
+      example: before winter photoperiod
+      selector:
+        text:
 
 restore_schedule:
   name: Restore backed up schedule
-  description: Restore the last persisted raw automatic schedule block for one or all Maxspect Syna-G controllers.
+  description: >-
+    Restore a persisted raw automatic schedule block for one or all Maxspect Syna-G controllers.
+    The backup's serial number must match the device.
   fields:
     device:
       name: Device
-      description: Optional device name or host. If omitted, restores all configured controllers with backups.
+      description: Optional device name or host. If omitted, restores all configured controllers that have backups (others are skipped).
       required: false
       example: aquarium-light-1
       selector:
         text:
+    index:
+      name: Backup index
+      description: Which backup to restore from the history, 0 = newest.
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 9
+          step: 1
 
 apply_lunar_config:
   name: Apply lunar config
@@ -176,3 +197,47 @@ apply_spectrum_preset:
           max: 100
           step: 1
           unit_of_measurement: "%"
+
+apply_schedule:
+  name: Apply automatic schedule
+  description: >-
+    Write a new automatic schedule (time points with six channel percentages) to one or all controllers,
+    one device at a time. Points are validated first; the live schedule header is preserved; a backup
+    labelled pre-apply_schedule is saved first by default; the readback must match exactly or the service
+    fails and stops before the next device. Optionally re-asserts automatic mode (MODE=1).
+  fields:
+    device:
+      name: Device
+      description: Optional device name or host. If omitted, applies to all configured controllers in order.
+      required: false
+      example: aquarium-light-1
+      selector:
+        text:
+    points:
+      name: Points
+      description: >-
+        List of schedule points. Each point has time (HH:MM) and channel_1..channel_6 (0-100):
+        1 Purplish Blue, 2 Pool Blue, 3 Royal Blue + Cool White, 4 Green, 5 Warm White, 6 Red.
+        Output ramps linearly between points and wraps around midnight.
+      required: true
+      example: |
+        - {time: "12:00", channel_1: 0, channel_2: 0, channel_3: 0, channel_4: 0, channel_5: 0, channel_6: 0}
+        - {time: "12:30", channel_1: 50, channel_2: 50, channel_3: 46, channel_4: 0, channel_5: 0, channel_6: 0}
+        - {time: "18:30", channel_1: 50, channel_2: 50, channel_3: 46, channel_4: 0, channel_5: 0, channel_6: 0}
+        - {time: "19:00", channel_1: 0, channel_2: 0, channel_3: 0, channel_4: 0, channel_5: 0, channel_6: 0}
+      selector:
+        object:
+    backup_first:
+      name: Backup first
+      description: Save the current schedule to the backup history (label pre-apply_schedule) before writing.
+      required: false
+      default: true
+      selector:
+        boolean:
+    resume_auto:
+      name: Resume automatic mode
+      description: After a verified write, set MODE=1 if the controller is not already in automatic mode.
+      required: false
+      default: true
+      selector:
+        boolean:

@@ -6,12 +6,18 @@ and used by the standalone probe script.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from datetime import datetime
+import logging
+import math
+import re
 import socket
 import time
 from math import ceil
 from typing import Any, BinaryIO
+
+_LOGGER = logging.getLogger(__name__)
 
 MAGIC = b"\x00\x00\x00\x03"
 CMD_HANDSHAKE = 0x0006
@@ -24,6 +30,17 @@ CMD_P0_REPLY = 0x0094
 P0_READ_STATUS = 0x12
 P0_READ_STATUS_ACK = 0x13
 P0_CONTROL = 0x11
+
+# Maximum number of frames read while waiting for a specific reply. GAgent
+# modules may push unsolicited status reports (0x0094) after changes; these
+# are skipped, bounded so a misbehaving peer cannot keep us reading forever.
+MAX_REPLY_FRAMES = 5
+
+SCHEDULE_BLOCK_LENGTH = 255
+SCHEDULE_RECORD_LENGTH = 9
+SCHEDULE_MIN_POINTS = 2
+SCHEDULE_MAX_POINTS = 28  # 2-byte header + 28 * 9-byte records fits in 255 bytes.
+_HHMM_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*$")
 
 # APK-derived getDeviceStatus payload for a 17-attribute schema:
 # SN(4-byte BE) + P0 read cmd 0x12 + 3-byte attribute bitmap.
@@ -154,17 +171,136 @@ def manual_channel_updates(values: list[int]) -> dict[str, int]:
 
 
 def schedule_auto_update(auto: bytes) -> dict[str, bytes]:
-    """Return a validated raw 255-byte auto/schedule update mapping."""
+    """Return a validated raw 255-byte auto/schedule update mapping.
+
+    Checks the block length, the point count, that every one of the `count`
+    records decodes to a valid point, and that the padding after the records
+    is all zero.
+    """
 
     value = bytes(auto)
-    if len(value) != 255:
+    if len(value) != SCHEDULE_BLOCK_LENGTH:
         raise ValueError("auto schedule block must be exactly 255 bytes")
     count = value[1]
-    if count > 28:  # 2-byte header + count * 9-byte records must fit in 255 bytes.
+    if count > SCHEDULE_MAX_POINTS:
         raise ValueError("auto schedule block contains too many points")
-    if 2 + count * 9 > len(value):
+    end = 2 + count * SCHEDULE_RECORD_LENGTH
+    if end > len(value):
         raise ValueError("auto schedule point count exceeds block length")
+    points = decode_schedule(value)
+    if len(points) != count:
+        raise ValueError(
+            f"auto schedule block declares {count} points but only {len(points)} are valid"
+        )
+    if any(value[end:]):
+        raise ValueError("auto schedule block padding after the records must be all zero")
     return {"auto": value}
+
+
+def _coerce_channel_level(value: Any, *, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer between 0 and 100, not a boolean")
+    if isinstance(value, int):
+        level = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{label} must be a whole number between 0 and 100, got {value!r}")
+        level = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        try:
+            level = int(text)
+        except ValueError:
+            try:
+                number = float(text)
+            except ValueError:
+                raise ValueError(f"{label} must be an integer between 0 and 100, got {value!r}") from None
+            if not math.isfinite(number) or not number.is_integer():
+                raise ValueError(f"{label} must be a whole number between 0 and 100, got {value!r}") from None
+            level = int(number)
+    else:
+        raise ValueError(f"{label} must be an integer between 0 and 100, got {value!r}")
+    if not 0 <= level <= 100:
+        raise ValueError(f"{label} must be between 0 and 100, got {level}")
+    return level
+
+
+def _parse_hhmm(value: Any, *, label: str) -> tuple[int, int]:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} time must be a 'HH:MM' string, got {value!r}")
+    match = _HHMM_RE.match(value)
+    if not match:
+        raise ValueError(f"{label} time must be in 'HH:MM' format, got {value!r}")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        raise ValueError(f"{label} time {value!r} is out of range (00:00-23:59)")
+    return hour, minute
+
+
+def validate_schedule_points(points: list[dict]) -> list[dict]:
+    """Validate and normalise schedule points for writing.
+
+    Each point is ``{"time": "HH:MM", "channel_1".."channel_6": 0..100}``.
+    Requires 2..28 points with strictly increasing times. Returns normalised
+    copies (zero-padded time, int channels, only known keys).
+    """
+
+    if isinstance(points, (str, bytes)) or not isinstance(points, (list, tuple)):
+        raise ValueError("schedule points must be a list of point objects")
+    if not SCHEDULE_MIN_POINTS <= len(points) <= SCHEDULE_MAX_POINTS:
+        raise ValueError(
+            f"schedule must contain between {SCHEDULE_MIN_POINTS} and {SCHEDULE_MAX_POINTS} points, got {len(points)}"
+        )
+    normalized: list[dict] = []
+    previous_minute: int | None = None
+    for position, point in enumerate(points, start=1):
+        label = f"schedule point {position}"
+        if not isinstance(point, dict):
+            raise ValueError(f"{label} must be an object, got {type(point).__name__}")
+        if "time" not in point:
+            raise ValueError(f"{label} is missing 'time'")
+        hour, minute = _parse_hhmm(point["time"], label=label)
+        minute_of_day = hour * 60 + minute
+        if previous_minute is not None and minute_of_day <= previous_minute:
+            raise ValueError(f"{label} time {hour:02d}:{minute:02d} must be later than the previous point")
+        previous_minute = minute_of_day
+        item: dict[str, Any] = {"time": f"{hour:02d}:{minute:02d}"}
+        for name in CHANNEL_NAMES:
+            if name not in point:
+                raise ValueError(f"{label} is missing '{name}'")
+            item[name] = _coerce_channel_level(point[name], label=f"{label} {name}")
+        normalized.append(item)
+    return normalized
+
+
+def encode_schedule(points: list[dict], *, header: int) -> bytes:
+    """Encode schedule points into the 255-byte auto/schedule block.
+
+    Layout: header byte, count byte, then count 9-byte records
+    (1-based index, hour, minute, channel_1..channel_6), zero padded.
+    The header byte's meaning is unknown; callers should copy it from the
+    current live block (see `schedule_header`).
+    """
+
+    if isinstance(header, bool) or not isinstance(header, int) or not 0 <= header <= 255:
+        raise ValueError(f"schedule header must be an integer between 0 and 255, got {header!r}")
+    validated = validate_schedule_points(points)
+    block = bytearray(SCHEDULE_BLOCK_LENGTH)
+    block[0] = header
+    block[1] = len(validated)
+    offset = 2
+    for index, point in enumerate(validated, start=1):
+        hour, minute = (int(part) for part in point["time"].split(":"))
+        record = bytes([index, hour, minute, *(point[name] for name in CHANNEL_NAMES)])
+        block[offset : offset + SCHEDULE_RECORD_LENGTH] = record
+        offset += SCHEDULE_RECORD_LENGTH
+    return bytes(block)
+
+
+def schedule_header(auto: bytes) -> int | None:
+    """Return the (semantically unknown) header byte of an auto block."""
+
+    return auto[0] if auto else None
 
 
 def _validate_three_percentages(values: list[int] | tuple[int, ...], field: str) -> list[int]:
@@ -365,10 +501,6 @@ def build_control_payload(_decoded_data: dict[str, Any], updates: dict[str, int 
     return serial.to_bytes(4, "big") + bytes([P0_CONTROL]) + _control_flags(ordered) + bytes(values)
 
 
-def _channels_any_on(point: dict[str, Any]) -> bool:
-    return any(int(point.get(f"channel_{idx}") or 0) > 0 for idx in range(1, 7))
-
-
 def _minutes_from_hhmm(value: str) -> int | None:
     try:
         hour, minute = value.split(":", 1)
@@ -377,13 +509,63 @@ def _minutes_from_hhmm(value: str) -> int | None:
         return None
 
 
+def interpolate_schedule(points: list[dict], minute_of_day: int) -> dict[str, int]:
+    """Return the linearly interpolated channel output at `minute_of_day`.
+
+    Interpolates between the previous and next schedule point, wrapping around
+    midnight: after the last point it ramps toward the first point of the next
+    day, before the first point it ramps from the last point of the previous
+    day. Values are rounded to the nearest integer (halves round up).
+    """
+
+    timed: list[tuple[int, dict]] = []
+    for point in points or []:
+        minute = _minutes_from_hhmm(point.get("time")) if isinstance(point, dict) else None
+        if minute is None:
+            continue
+        timed.append((minute, point))
+    if not timed:
+        return {}
+    timed.sort(key=lambda item: item[0])
+
+    def levels(point: dict) -> list[float]:
+        return [float(point.get(name) or 0) for name in CHANNEL_NAMES]
+
+    if len(timed) == 1:
+        return {name: int(math.floor(value + 0.5)) for name, value in zip(CHANNEL_NAMES, levels(timed[0][1]), strict=True)}
+
+    now = int(minute_of_day) % 1440
+    previous = None
+    following = None
+    for minute, point in timed:
+        if minute <= now:
+            previous = (minute, point)
+        elif following is None:
+            following = (minute, point)
+    if previous is None:  # before the first point: ramp from yesterday's last point
+        previous = (timed[-1][0] - 1440, timed[-1][1])
+    if following is None:  # after the last point: ramp toward tomorrow's first point
+        following = (timed[0][0] + 1440, timed[0][1])
+
+    start_minute, start_point = previous
+    end_minute, end_point = following
+    span = end_minute - start_minute
+    fraction = 0.0 if span <= 0 else (now - start_minute) / span
+    start_levels = levels(start_point)
+    end_levels = levels(end_point)
+    return {
+        name: int(math.floor(start + (end - start) * fraction + 0.5))
+        for name, start, end in zip(CHANNEL_NAMES, start_levels, end_levels, strict=True)
+    }
+
+
 def infer_lighting_phase(decoded_data: dict[str, Any]) -> str | None:
     """Infer the user-visible lighting phase from mode, clock, and schedule.
 
-    The Maxspect controller appears to handle lunar/night output internally in
-    auto mode after the programmed schedule reaches an all-zero point. The raw
-    channel datapoints can still show the last daytime channel set, so classify
-    the phase from the schedule window instead of channels alone.
+    In auto mode the raw channel datapoints are stale manual values, so the
+    phase is derived from the schedule interpolated at the device clock: any
+    channel above zero is daylight (including ramps between points); all zero
+    is lunar when the lunar feature is enabled, otherwise off.
     """
 
     mode = decoded_data.get("MODE")
@@ -400,18 +582,12 @@ def infer_lighting_phase(decoded_data: dict[str, Any]) -> str | None:
     now = _minutes_from_hhmm(device_time[11:16])
     if now is None:
         return "auto"
-    timed_points = [(_minutes_from_hhmm(point.get("time")), point) for point in points]
-    timed_points = [(minute, point) for minute, point in timed_points if minute is not None]
-    if not timed_points:
+    expected = interpolate_schedule(points, now)
+    if not expected:
         return "auto"
-    timed_points.sort(key=lambda item: item[0])
-    current = timed_points[-1][1]
-    for minute, point in timed_points:
-        if minute <= now:
-            current = point
-        else:
-            break
-    return "auto_daylight" if _channels_any_on(current) else "auto_lunar"
+    if any(level > 0 for level in expected.values()):
+        return "auto_daylight"
+    return "auto_lunar" if decoded_data.get("lunar_enabled") else "auto_off"
 
 
 def decode_other_block(other: bytes) -> dict[str, Any]:
@@ -454,16 +630,19 @@ def decode_schedule(auto: bytes) -> list[dict[str, int | str]]:
     count = auto[1]
     points: list[dict[str, int | str]] = []
     offset = 2
-    for _ in range(count):
-        chunk = auto[offset : offset + 9]
-        if len(chunk) < 9:
+    for position in range(1, count + 1):
+        chunk = auto[offset : offset + SCHEDULE_RECORD_LENGTH]
+        if len(chunk) < SCHEDULE_RECORD_LENGTH:
+            _LOGGER.debug("schedule record %s truncated (%s bytes); stopping", position, len(chunk))
             break
         _, hour, minute, *channels = chunk
         if hour <= 23 and minute <= 59:
             point: dict[str, int | str] = {"time": f"{hour:02d}:{minute:02d}"}
             point.update({f"channel_{idx}": channels[idx - 1] for idx in range(1, 7)})
             points.append(point)
-        offset += 9
+        else:
+            _LOGGER.debug("dropping invalid schedule record %s: %s", position, bytes(chunk).hex())
+        offset += SCHEDULE_RECORD_LENGTH
     return points
 
 
@@ -528,11 +707,12 @@ def decode_maxspect_status_payload(payload: bytes) -> dict[str, Any] | None:
     values.update(
         {
             "auto": auto.hex(),
+            "schedule_header": schedule_header(auto),
             "schedule_points": schedule_points,
             "schedule_summary": "; ".join(
                 f"{point['time']} {point['channel_1']}/{point['channel_2']}/{point['channel_3']}/{point['channel_4']}/{point['channel_5']}/{point['channel_6']}"
                 for point in schedule_points
-            ) or "unknown",
+            ) or "empty",
             "display": display.hex(),
             "quick_display": quick_display.hex(),
             "time_hex": time_value.hex(),
@@ -553,52 +733,106 @@ def decode_maxspect_status_payload(payload: bytes) -> dict[str, Any] | None:
     return values
 
 
-def _read_status_after_handshake(stream: BinaryIO, serial: int = 3) -> Frame:
+def _read_matching_frame(stream: BinaryIO, matches: Any, description: str, timeout: float | None) -> Frame:
+    """Read up to MAX_REPLY_FRAMES frames until `matches(frame)` is true.
+
+    Non-matching frames (e.g. unsolicited status pushes) are skipped. Each
+    read is additionally bounded by the socket timeout; the overall loop is
+    bounded by `timeout` seconds when given.
+    """
+
+    deadline = None if timeout is None else time.monotonic() + timeout
+    for _ in range(MAX_REPLY_FRAMES):
+        if deadline is not None and time.monotonic() > deadline:
+            break
+        frame = read_frame(stream)
+        if matches(frame):
+            return frame
+        _LOGGER.debug("skipping frame %04x while waiting for %s: %s", frame.command, description, frame.payload[:16].hex())
+    raise GAgentError(f"no {description} received within {MAX_REPLY_FRAMES} frames")
+
+
+def _is_status_reply(frame: Frame) -> bool:
+    return frame.command == CMD_P0_REPLY and len(frame.payload) > 4 and frame.payload[4] == P0_READ_STATUS_ACK
+
+
+def _read_status_after_handshake(stream: BinaryIO, serial: int = 3, timeout: float | None = None) -> Frame:
     stream.write(build_frame(CMD_P0, status_request_payload(serial)))
-    status = read_frame(stream)
-    if status.command != CMD_P0_REPLY:
-        raise GAgentError(f"expected 0094, got {status.command:04x}")
-    return status
+    return _read_matching_frame(stream, _is_status_reply, "0094 status reply", timeout)
 
 
-def _expect_control_ack(stream: BinaryIO, serial: int) -> None:
-    ack = read_frame(stream)
-    if ack.command != CMD_P0_REPLY:
-        raise GAgentError(f"expected 0094 ACK, got {ack.command:04x}")
-    if ack.payload != serial.to_bytes(4, "big"):
-        raise GAgentError(f"unexpected control ACK payload {ack.payload.hex()}")
+def _expect_control_ack(stream: BinaryIO, serial: int, timeout: float | None = None) -> Frame:
+    expected = serial.to_bytes(4, "big")
+    return _read_matching_frame(
+        stream,
+        lambda frame: frame.command == CMD_P0_REPLY and frame.payload == expected,
+        f"0094 control ACK for serial {serial}",
+        timeout,
+    )
+
+
+def _close_quietly(*resources: Any) -> None:
+    for resource in resources:
+        if resource is None:
+            continue
+        try:
+            resource.close()
+        except Exception:  # noqa: BLE001 - best effort cleanup
+            pass
 
 
 def _open_authenticated_stream(host: str, port: int, timeout: float) -> tuple[socket.socket, Any]:
+    """Connect, handshake and authenticate. Closes everything on failure."""
+
     sock = socket.create_connection((host, port), timeout=timeout)
-    sock.settimeout(timeout)
-    stream = sock.makefile("rwb", buffering=0)
+    stream = None
+    try:
+        sock.settimeout(timeout)
+        stream = sock.makefile("rwb", buffering=0)
 
-    stream.write(build_frame(CMD_HANDSHAKE))
-    hello = read_frame(stream)
-    if hello.command != CMD_HANDSHAKE_REPLY:
-        sock.close()
-        raise GAgentError(f"expected 0007, got {hello.command:04x}")
+        stream.write(build_frame(CMD_HANDSHAKE))
+        hello = read_frame(stream)
+        if hello.command != CMD_HANDSHAKE_REPLY:
+            raise GAgentError(f"expected 0007, got {hello.command:04x}")
 
-    stream.write(build_frame(CMD_AUTH, hello.payload))
-    auth = read_frame(stream)
-    if auth.command != CMD_AUTH_REPLY:
-        sock.close()
-        raise GAgentError(f"expected 0009, got {auth.command:04x}")
+        stream.write(build_frame(CMD_AUTH, hello.payload))
+        auth = read_frame(stream)
+        if auth.command != CMD_AUTH_REPLY:
+            raise GAgentError(f"expected 0009, got {auth.command:04x}")
+    except BaseException:
+        _close_quietly(stream, sock)
+        raise
     return sock, stream
 
 
-def control(host: str, updates: dict[str, int | bytes], port: int = 12416, timeout: float = 5.0, serial: int = 4) -> ProbeResult:
-    """Send a local control update and return a fresh readback probe result."""
+@contextlib.contextmanager
+def _authenticated_session(host: str, port: int, timeout: float):
+    """Yield an authenticated stream; always closes the stream and socket.
 
-    current = probe(host, port, timeout)
-    if not current.online:
-        raise GAgentError(current.error or "device is offline")
-    payload = build_control_payload(current.decoded_data, updates, serial=serial)
+    `sock.makefile()` holds a reference on the socket's fd, so closing only the
+    socket would leave the fd open while the stream lives.
+    """
+
     sock, stream = _open_authenticated_stream(host, port, timeout)
-    with sock:
+    try:
+        yield stream
+    finally:
+        _close_quietly(stream, sock)
+
+
+def control(host: str, updates: dict[str, int | bytes], port: int = 12416, timeout: float = 5.0, serial: int = 4) -> ProbeResult:
+    """Send a local control update and return a fresh readback probe result.
+
+    No pre-write probe: `build_control_payload` encodes only the requested
+    updates (compact var_len control) and never reads the current state, for
+    every supported attribute including `auto` and `other` (callers that do a
+    read-modify-write pass the complete new block).
+    """
+
+    payload = build_control_payload({}, updates, serial=serial)
+    with _authenticated_session(host, port, timeout) as stream:
         stream.write(build_frame(CMD_P0, payload))
-        _expect_control_ack(stream, serial)
+        _expect_control_ack(stream, serial, timeout)
     # ACK only means accepted; success is determined by a fresh readback.
     return probe(host, port, timeout)
 
@@ -609,14 +843,17 @@ def probe(host: str, port: int = 12416, timeout: float = 5.0) -> ProbeResult:
     started = time.monotonic()
     result = ProbeResult(host=host, port=port, online=False)
     try:
-        sock, stream = _open_authenticated_stream(host, port, timeout)
-        with sock:
-            status = _read_status_after_handshake(stream)
+        with _authenticated_session(host, port, timeout) as stream:
+            status = _read_status_after_handshake(stream, timeout=timeout)
+        result.last_command = status.command
+        result.last_payload_hex = status.payload[:64].hex()
+        result.status_payload_length = len(status.payload)
+        decoded = decode_maxspect_status_payload(status.payload)
+        if decoded is None:
+            result.error = "undecodable status payload"
+        else:
+            result.decoded_data = decoded
             result.online = True
-            result.last_command = status.command
-            result.last_payload_hex = status.payload[:64].hex()
-            result.status_payload_length = len(status.payload)
-            result.decoded_data = decode_maxspect_status_payload(status.payload) or {}
     except Exception as exc:  # noqa: BLE001 - surfaced as diagnostic sensor
         result.error = f"{type(exc).__name__}: {exc}"
     finally:

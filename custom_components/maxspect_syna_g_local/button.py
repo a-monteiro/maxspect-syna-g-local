@@ -8,8 +8,8 @@ from typing import Any
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -33,7 +33,8 @@ BUTTONS: tuple[ButtonDescription, ...] = (
         label="resume automatic schedule",
         key="resume_auto",
         icon="mdi:calendar-sync",
-        press=lambda coordinator: coordinator.async_resume_auto(),
+        # Always writes MODE=1, even if the cached state already says auto.
+        press=lambda coordinator: coordinator.async_resume_auto(force=True),
     ),
     ButtonDescription(
         label="manual all channels off",

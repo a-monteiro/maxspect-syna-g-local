@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import MaxspectCoordinator
+from . import MaxspectCoordinator, scheduled_output, value_source
 from .const import DOMAIN
 
 
@@ -54,12 +54,21 @@ class MaxspectSynaGLight(CoordinatorEntity[MaxspectCoordinator], LightEntity):
             "channel_labels": decoded.get("channel_labels"),
             "channels_labeled_summary": decoded.get("channels_labeled_summary"),
             "schedule_summary": decoded.get("schedule_summary"),
+            # channel_1..6 are only live output in manual mode; in auto mode they
+            # are the stored manual setpoint and the schedule drives the LEDs.
+            "value_source": value_source(decoded),
+            "scheduled_output": scheduled_output(decoded),
         }
 
     async def async_turn_on(self, **kwargs) -> None:
-        """Resume the stored automatic/lunar schedule."""
+        """Resume the stored automatic/lunar schedule.
 
-        await self.coordinator.async_resume_auto()
+        Generic callers (scenes, groups, voice assistants) often call turn_on
+        repeatedly, so the MODE=1 write is skipped when already in auto mode.
+        The explicit "resume automatic schedule" button always writes.
+        """
+
+        await self.coordinator.async_resume_auto(force=False)
 
     async def async_turn_off(self, **kwargs) -> None:
         """Avoid destructive output-zeroing from generic HA light off.
