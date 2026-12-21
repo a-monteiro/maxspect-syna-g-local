@@ -21,8 +21,8 @@ from custom_components.maxspect_syna_g_local.const import DOMAIN  # noqa: E402
 
 from .test_ha_layer import FakeDevice, FakeNetwork  # noqa: E402
 
-SERIAL_1 = "MJ-L1B001349"
-SERIAL_2 = "MJ-L1B001248"
+SERIAL_1 = "MJ-L1B000001"
+SERIAL_2 = "MJ-L1B000002"
 HOST_1 = "192.0.2.86"
 HOST_2 = "192.0.2.87"
 
@@ -231,7 +231,7 @@ async def test_duplicate_serial_in_entry_uses_host_for_second(hass, network, cap
 
 
 def test_valid_serial():
-    assert integration.valid_serial(" MJ-L1B001349 ") == "MJ-L1B001349"
+    assert integration.valid_serial(" MJ-L1B000001 ") == "MJ-L1B000001"
     for bad in (None, "", "MJ", "MJ-\x00\x01garbage", 12, "x" * 40):
         assert integration.valid_serial(bad) is None
 
@@ -374,8 +374,8 @@ async def test_reconfigure_errors_and_retry(hass, network):
     result = await hass.config_entries.flow.async_configure(flow_id, {"host": "192.0.2.91", "port": 12416})
     assert result["errors"] == {"base": "cannot_connect"}
     # A different controller answers.
-    network.devices["192.168.2.92"] = FakeDevice("192.168.2.92", "MJ-OTHER00001")
-    result = await hass.config_entries.flow.async_configure(flow_id, {"host": "192.168.2.92", "port": 12416})
+    network.devices["192.0.2.92"] = FakeDevice("192.0.2.92", "MJ-OTHER00001")
+    result = await hass.config_entries.flow.async_configure(flow_id, {"host": "192.0.2.92", "port": 12416})
     assert result["errors"] == {"base": "wrong_device"}
     # Invalid port.
     with pytest.raises(vol.Invalid):
@@ -395,17 +395,17 @@ async def test_reconfigure_moves_host_based_ids_when_serial_unknown(hass, networ
     await _setup(hass, entry)
     assert er.async_get(hass).async_get("light.aquarium_light_1").unique_id == f"{HOST_1}_light"
     moved = network.devices.pop(HOST_1)
-    network.devices["192.168.2.95"] = moved
+    network.devices["192.0.2.95"] = moved
 
     result = await entry.start_reconfigure_flow(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"device": "0"})
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"host": "192.168.2.95"})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"host": "192.0.2.95"})
     assert result["reason"] == "reconfigure_successful"
     await hass.async_block_till_done()
     ent_reg = er.async_get(hass)
-    assert ent_reg.async_get("light.aquarium_light_1").unique_id == "192.168.2.95_light"
-    assert ent_reg.async_get("sensor.aquarium_light_1_schedule").unique_id == "192.168.2.95_schedule"
-    assert dr.async_get(hass).async_get_device_by_identifier((DOMAIN, "192.168.2.95"), entry.entry_id) is not None
+    assert ent_reg.async_get("light.aquarium_light_1").unique_id == "192.0.2.95_light"
+    assert ent_reg.async_get("sensor.aquarium_light_1_schedule").unique_id == "192.0.2.95_schedule"
+    assert dr.async_get(hass).async_get_device_by_identifier((DOMAIN, "192.0.2.95"), entry.entry_id) is not None
     assert not [eid for eid in _entity_snapshot(hass, entry) if eid.startswith("light.aquarium_light_1_")]
 
 

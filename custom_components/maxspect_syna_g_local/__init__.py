@@ -625,7 +625,7 @@ class MaxspectCoordinator(DataUpdateCoordinator):
 
 
 def valid_serial(value: Any) -> str | None:
-    """Return a plausible controller serial (e.g. MJ-L1B001349) or None."""
+    """Return a plausible controller serial (e.g. MJ-L1B000001) or None."""
 
     if not isinstance(value, str):
         return None

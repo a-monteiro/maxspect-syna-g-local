@@ -1,12 +1,28 @@
 # Maxspect Syna-G Local
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://www.hacs.xyz/)
-[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.6%2B-blue.svg)](https://www.home-assistant.io/)
+[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=a-monteiro&repository=maxspect-syna-g-local&category=integration)
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=maxspect_syna_g_local)
+
+[![Validate](https://github.com/a-monteiro/maxspect-syna-g-local/actions/workflows/validate.yml/badge.svg)](https://github.com/a-monteiro/maxspect-syna-g-local/actions/workflows/validate.yml)
+[![Hassfest](https://github.com/a-monteiro/maxspect-syna-g-local/actions/workflows/hassfest.yml/badge.svg)](https://github.com/a-monteiro/maxspect-syna-g-local/actions/workflows/hassfest.yml)
+[![Tests](https://github.com/a-monteiro/maxspect-syna-g-local/actions/workflows/tests.yml/badge.svg)](https://github.com/a-monteiro/maxspect-syna-g-local/actions/workflows/tests.yml)
+[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.11%2B-blue.svg)](https://www.home-assistant.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Local Home Assistant custom integration for Maxspect Syna-G / Jump aquarium lights that speak the local Gizwits/GAgent protocol on TCP `12416`.
+Local (no cloud) Home Assistant custom integration for Maxspect Syna-G / Jump reef aquarium lights that speak the local Gizwits/GAgent protocol on TCP `12416`.
 
 Status: **experimental but live-tested**. Read/status support is broad; writes are deliberately explicit and guarded.
+
+> [!WARNING]
+> **Unofficial project.** This integration is not affiliated with, endorsed by, or supported by Maxspect or Gizwits. "Maxspect", "Syna-G" and "Gizwits" are trademarks of their respective owners and are used only to describe compatibility.
+> The local protocol was reverse-engineered from network captures and the public mobile app; it is undocumented and may change with firmware updates.
+> Writes (buttons, services, presets, schedule and lunar changes) change the **live lighting of your aquarium**. A wrong schedule or intensity can stress or harm livestock. Back up your schedule first, test carefully, and use it at your own risk. The software is provided "as is", without warranty (see [LICENSE](LICENSE)).
+
+## Tested hardware
+
+- 2 × Maxspect Syna-G controllers, model **MJ-L1B**, on the local network (Gizwits GAgent LAN, TCP `12416`).
+
+Other Maxspect Jump / Syna-G models using the same Gizwits product may work but are untested. Reports are welcome in the [issue tracker](https://github.com/a-monteiro/maxspect-syna-g-local/issues).
 
 ## Features
 
@@ -43,23 +59,16 @@ Status: **experimental but live-tested**. Read/status support is broad; writes a
   - restore backed-up schedule
 - Optional diagnostic raw-block sensors for protocol research.
 
-## Installation with HACS
+## Installation
 
-This is a custom repository, not a default HACS repository.
+### Marketplace (HACS)
 
-1. Open Home Assistant.
-2. Go to **HACS → Integrations**.
-3. Open the three-dot menu and choose **Custom repositories**.
-4. Add this repository URL:
+Use the **Open in Marketplace** badge above, or:
 
-   ```text
-   https://github.com/a-monteiro/maxspect-syna-g-local
-   ```
-
-5. Select category **Integration**.
-6. Install **Maxspect Syna-G Local**.
-7. Restart Home Assistant.
-8. Add the integration from:
+1. Open the Marketplace (HACS) in Home Assistant and search for **Maxspect Syna-G Local**.
+   If it is not listed yet, add it as a custom repository: three-dot menu → **Custom repositories** → `https://github.com/a-monteiro/maxspect-syna-g-local`, type **Integration**.
+2. Install **Maxspect Syna-G Local** and restart Home Assistant.
+3. Add the integration with the **Add integration** badge above, or from:
 
    ```text
    Settings → Devices & services → Add integration → Maxspect Syna-G Local
@@ -97,7 +106,7 @@ Use **Settings → Devices & services → Maxspect Syna-G Local → ⋮ → Reco
 
 ### Entity identity (v0.12.0+)
 
-Entities and devices are identified by the controller serial number (for example `MJ-L1B001349_light`, device identifier `MJ-L1B001349`) instead of its IP address, so a DHCP/IP change no longer creates new entities. On the first start of v0.12.0 the existing host-based registry entries (`<ip>_<key>`, device `<ip>`) are migrated in place after the first successful poll: entity IDs, custom names, areas and history are kept. The serial is also stored in the config entry. The migration is idempotent; a registry collision is logged and skipped. If a controller's serial cannot be read, it keeps host-based IDs (a warning is logged) and is migrated on a later start.
+Entities and devices are identified by the controller serial number (for example `MJ-L1B000001_light`, device identifier `MJ-L1B000001`) instead of its IP address, so a DHCP/IP change no longer creates new entities. On the first start of v0.12.0 the existing host-based registry entries (`<ip>_<key>`, device `<ip>`) are migrated in place after the first successful poll: entity IDs, custom names, areas and history are kept. The serial is also stored in the config entry. The migration is idempotent; a registry collision is logged and skipped. If a controller's serial cannot be read, it keeps host-based IDs (a warning is logged) and is migrated on a later start.
 
 ## Entities
 
@@ -347,9 +356,9 @@ If a controller is unavailable:
 
 ```bash
 python3 -m compileall -q custom_components scripts tests
-python3 -m pytest -q
-# Home Assistant layer tests need pytest-homeassistant-custom-component:
-python3 -m pytest -q -o asyncio_mode=auto tests
+# Python 3.14; installs pytest-homeassistant-custom-component (Home Assistant 2026.10.x)
+python3 -m pip install -r requirements_test.txt
+python3 -m pytest -q tests
 python3 scripts/probe_maxspect.py <device-ip-or-hostname>
 ```
 
@@ -358,7 +367,7 @@ Before publishing, also scan the repository for private hostnames, private IPs, 
 ## Compatibility
 
 - Home Assistant: `2024.11.0` or newer (reconfigure flow), as declared in `hacs.json`.
-- Installation type: HACS custom repository or manual custom component copy.
+- Installation type: Marketplace (HACS) or manual custom component copy.
 - Network: local polling.
 
 ## License
