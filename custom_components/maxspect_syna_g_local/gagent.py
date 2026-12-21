@@ -39,6 +39,9 @@ MAX_REPLY_FRAMES = 5
 SCHEDULE_BLOCK_LENGTH = 255
 SCHEDULE_RECORD_LENGTH = 9
 SCHEDULE_MIN_POINTS = 2
+OTHER_BLOCK_LENGTH = 255
+LUNAR_PREFIX_LENGTH = 26
+SERIAL_PREFIX = b"MJ-"
 SCHEDULE_MAX_POINTS = 28  # 2-byte header + 28 * 9-byte records fits in 255 bytes.
 _HHMM_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*$")
 
@@ -312,6 +315,22 @@ def _validate_three_percentages(values: list[int] | tuple[int, ...], field: str)
     return levels
 
 
+def normalize_other_block(other: bytes) -> bytes:
+    """Return `other` as exactly OTHER_BLOCK_LENGTH bytes for a control write.
+
+    Blocks shorter than 255 bytes (only produced by the serial-search fallback
+    in the status decoder) are zero-padded; longer blocks are rejected because
+    the device schema defines a fixed 255-byte attribute.
+    """
+
+    value = bytes(other)
+    if len(value) < LUNAR_PREFIX_LENGTH:
+        raise ValueError("other block is too short for lunar fields")
+    if len(value) > OTHER_BLOCK_LENGTH:
+        raise ValueError(f"other block must be at most {OTHER_BLOCK_LENGTH} bytes, got {len(value)}")
+    return value.ljust(OTHER_BLOCK_LENGTH, b"\x00")
+
+
 def lunar_other_update(
     other: bytes,
     *,
@@ -326,8 +345,8 @@ def lunar_other_update(
     preserved byte-for-byte.
     """
 
-    value = bytearray(other)
-    if len(value) < 26 or value[0] < 25:
+    value = bytearray(normalize_other_block(other))
+    if value[0] < 25:
         raise ValueError("other block is too short for lunar fields")
     if high_channels is not None:
         value[3:6] = bytes(_validate_three_percentages(high_channels, "high_channels"))
@@ -489,10 +508,7 @@ def build_control_payload(_decoded_data: dict[str, Any], updates: dict[str, int 
             values.extend(value)
             continue
         if name == "other":
-            value = bytes(updates[name])
-            if len(value) < 26:
-                raise ValueError("other must include the lunar prefix")
-            values.extend(value)
+            values.extend(normalize_other_block(bytes(updates[name])))
             continue
         value = int(updates[name])
         if not 0 <= value <= 255:
@@ -692,13 +708,20 @@ def decode_maxspect_status_payload(payload: bytes) -> dict[str, Any] | None:
     offset += 7
     time_value = data[offset : offset + 6]
     offset += 6
-    # The APK schema says `other` is 255 bytes, but live MJ2 firmware pads a few
-    # extra bytes before the fixed 12-byte serial. Anchor the read-only serial on
-    # its stable ASCII prefix rather than losing the trailing digits.
-    serial_offset = data.find(b"MJ-", offset)
-    if serial_offset < 0:
-        serial_offset = offset + 255
-    other = data[offset:serial_offset]
+    # `other` is exactly OTHER_BLOCK_LENGTH (255) bytes and the fixed 12-byte
+    # ASCII serial ("MJ-...") follows immediately (verified live: payload 575 =
+    # 4+1+3+567). Older captures had a few zero pad bytes before the serial, so
+    # search for the "MJ-" anchor only when it is not at the expected offset.
+    other_end = offset + OTHER_BLOCK_LENGTH
+    serial_offset = other_end
+    if data[other_end : other_end + 3] != SERIAL_PREFIX:
+        found = data.find(SERIAL_PREFIX, offset)
+        _LOGGER.debug(
+            "Serial prefix not at expected offset %s; fallback search found it at %s", other_end, found
+        )
+        if found >= 0:
+            serial_offset = found
+    other = data[offset : min(serial_offset, other_end)]
     serial = data[serial_offset : serial_offset + 12]
     password = data[serial_offset + 12 : serial_offset + 29]
 

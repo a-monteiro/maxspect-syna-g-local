@@ -28,7 +28,7 @@ class MaxspectSynaGLight(CoordinatorEntity[MaxspectCoordinator], LightEntity):
     def __init__(self, coordinator: MaxspectCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_name = coordinator.device_name
-        self._attr_unique_id = f"{coordinator.host}_light"
+        self._attr_unique_id = coordinator.unique_id_for("light")
 
     @property
     def is_on(self) -> bool | None:
@@ -84,9 +84,4 @@ class MaxspectSynaGLight(CoordinatorEntity[MaxspectCoordinator], LightEntity):
 
     @property
     def device_info(self):
-        return {
-            "identifiers": {(DOMAIN, self.coordinator.host)},
-            "name": self.coordinator.device_name,
-            "manufacturer": "Maxspect",
-            "model": "Syna-G / Jump (Gizwits local)",
-        }
+        return self.coordinator.device_info

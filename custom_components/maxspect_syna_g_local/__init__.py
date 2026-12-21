@@ -7,15 +7,18 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 import inspect
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_NAME
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -26,7 +29,7 @@ except ImportError:  # pragma: no cover - very old HA
     SupportsResponse = None  # type: ignore[assignment]
 
 from . import gagent
-from .const import CONF_DEVICES, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL_SECONDS, DOMAIN
+from .const import CONF_DEVICES, CONF_SERIAL, DEFAULT_PORT, DEFAULT_SCAN_INTERVAL_SECONDS, DOMAIN
 from .gagent import (
     CHANNEL_LABELS_SHORT,
     CHANNEL_NAMES,
@@ -57,6 +60,10 @@ SERVICE_RESTORE_SCHEDULE = "restore_schedule"
 SERVICE_APPLY_LUNAR_CONFIG = "apply_lunar_config"
 SERVICE_APPLY_SPECTRUM_PRESET = "apply_spectrum_preset"
 SERVICE_APPLY_SCHEDULE = "apply_schedule"
+
+SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,31}$")
+MANUFACTURER = "Maxspect"
+MODEL = "Syna-G / Jump (Gizwits local)"
 
 VALUE_SOURCE_LIVE = "live_manual_output"
 VALUE_SOURCE_SETPOINT = "manual_setpoint_not_live"
@@ -275,6 +282,40 @@ class MaxspectCoordinator(DataUpdateCoordinator):
         self.store_lock = store_lock or asyncio.Lock()
         self.io_lock = asyncio.Lock()
         self._consecutive_failures = 0
+        # Stable identity used for unique_ids/device identifiers. Fixed at setup
+        # (after the first refresh) so ids never change while the entry is loaded.
+        self.serial: str | None = None
+
+    @property
+    def identity(self) -> str:
+        """Return the stable id prefix: the controller serial, else its host."""
+
+        return self.serial or self.host
+
+    def unique_id_for(self, key: str) -> str:
+        """Return the entity unique_id for one entity key."""
+
+        return f"{self.identity}_{key}"
+
+    @property
+    def device_info(self) -> dict[str, Any]:
+        """Return shared device registry info for this controller."""
+
+        info: dict[str, Any] = {
+            "identifiers": {(DOMAIN, self.identity)},
+            "name": self.device_name,
+            "manufacturer": MANUFACTURER,
+            "model": MODEL,
+        }
+        if self.serial:
+            info["serial_number"] = self.serial
+        return info
+
+    @property
+    def live_serial(self) -> str | None:
+        """Return the serial decoded from the latest status, if plausible."""
+
+        return valid_serial(self.cached_decoded.get("serial_number"))
 
     # -- low-level I/O (callers must hold io_lock for the *_unlocked variants) --
 
@@ -583,6 +624,118 @@ class MaxspectCoordinator(DataUpdateCoordinator):
         return summary
 
 
+def valid_serial(value: Any) -> str | None:
+    """Return a plausible controller serial (e.g. MJ-L1B001349) or None."""
+
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if SERIAL_RE.match(value) else None
+
+
+def _resolve_serial(coordinator: MaxspectCoordinator, stored: str | None, used: set[str]) -> str | None:
+    """Pick the identity serial for a coordinator after its first refresh."""
+
+    live = coordinator.live_serial
+    stored = valid_serial(stored)
+    if live and stored and live != stored:
+        _LOGGER.warning(
+            "%s (%s) reports serial %s but %s was stored; using the live serial (new device?)",
+            coordinator.device_name,
+            coordinator.host,
+            live,
+            stored,
+        )
+    serial = live or stored
+    if serial is None:
+        _LOGGER.warning(
+            "%s (%s): controller serial unknown; using host-based entity ids for now",
+            coordinator.device_name,
+            coordinator.host,
+        )
+        return None
+    if not live:
+        _LOGGER.warning(
+            "%s (%s): live serial unavailable, using stored serial %s", coordinator.device_name, coordinator.host, serial
+        )
+    if serial in used:
+        _LOGGER.warning(
+            "%s (%s): serial %s is already used by another configured device; using host-based ids",
+            coordinator.device_name,
+            coordinator.host,
+            serial,
+        )
+        return None
+    return serial
+
+
+def _get_entry_device(dev_reg: dr.DeviceRegistry, entry: ConfigEntry, identifier: str) -> dr.DeviceEntry | None:
+    """Return this entry's device with (DOMAIN, identifier), across HA versions."""
+
+    getter = getattr(dev_reg, "async_get_device_by_identifier", None)
+    if getter is not None:  # HA >= 2026.x: identifiers are unique per config entry
+        return getter((DOMAIN, identifier), entry.entry_id)
+    device = dev_reg.async_get_device(identifiers={(DOMAIN, identifier)})  # pragma: no cover - older HA
+    if device is not None and entry.entry_id not in device.config_entries:  # pragma: no cover
+        return None
+    return device  # pragma: no cover
+
+
+@callback
+def async_migrate_identity(hass: HomeAssistant, entry: ConfigEntry, old_prefix: str, new_prefix: str) -> None:
+    """Move entity unique_ids and device identifiers from old_prefix to new_prefix.
+
+    Entity ids, names, areas and history are kept because the registry entries
+    are updated in place. Idempotent: nothing matches once migrated. Collisions
+    (target id already registered) are logged and skipped, never overwritten.
+    """
+
+    if not old_prefix or not new_prefix or old_prefix == new_prefix:
+        return
+    ent_reg = er.async_get(hass)
+    old_start = f"{old_prefix}_"
+    for reg_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+        if not reg_entry.unique_id.startswith(old_start):
+            continue
+        new_unique_id = f"{new_prefix}_{reg_entry.unique_id[len(old_start):]}"
+        existing = ent_reg.async_get_entity_id(reg_entry.domain, reg_entry.platform, new_unique_id)
+        if existing is not None:
+            _LOGGER.warning(
+                "Not migrating %s: unique_id %s already belongs to %s", reg_entry.entity_id, new_unique_id, existing
+            )
+            continue
+        _LOGGER.info("Migrating %s unique_id %s -> %s", reg_entry.entity_id, reg_entry.unique_id, new_unique_id)
+        ent_reg.async_update_entity(reg_entry.entity_id, new_unique_id=new_unique_id)
+
+    dev_reg = dr.async_get(hass)
+    device = _get_entry_device(dev_reg, entry, old_prefix)
+    if device is None:
+        return
+    if _get_entry_device(dev_reg, entry, new_prefix) is not None:
+        _LOGGER.warning("Not migrating device %s: identifier %s already registered", device.name, new_prefix)
+        return
+    identifiers = {ident for ident in device.identifiers if ident != (DOMAIN, old_prefix)} | {(DOMAIN, new_prefix)}
+    _LOGGER.info("Migrating device %s identifier %s -> %s", device.name, old_prefix, new_prefix)
+    dev_reg.async_update_device(device.id, new_identifiers=identifiers)
+
+
+def _async_setup_identities(hass: HomeAssistant, entry: ConfigEntry, coordinators: list[MaxspectCoordinator]) -> None:
+    """Assign serial identities, migrate host-based registry ids, persist serials."""
+
+    devices = [dict(device) for device in (entry.data.get(CONF_DEVICES) or [entry.data])]
+    used: set[str] = set()
+    for coordinator, device in zip(coordinators, devices, strict=True):
+        serial = _resolve_serial(coordinator, device.get(CONF_SERIAL), used)
+        coordinator.serial = serial
+        if serial is None:
+            continue
+        used.add(serial)
+        async_migrate_identity(hass, entry, coordinator.host, serial)
+        device[CONF_SERIAL] = serial
+    if CONF_DEVICES in entry.data and devices != list(entry.data[CONF_DEVICES]):
+        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_DEVICES: devices})
+
+
 def _patch_triplet(values: list[int] | None, index: int, value: int) -> list[int]:
     current = [int(v) for v in (values or [0, 0, 0])][:3]
     while len(current) < 3:
@@ -629,6 +782,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await coordinator.async_config_entry_first_refresh()
         coordinators.append(coordinator)
 
+    _async_setup_identities(hass, entry, coordinators)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinators
     _async_register_services(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

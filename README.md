@@ -89,6 +89,16 @@ Requirements:
 - The controller must already be paired/configured by the official app or existing local setup.
 - Static DHCP reservations or stable hostnames are recommended.
 
+Each host is connection-tested when you add it (`cannot_connect` is shown and you can retry if the controller does not answer), the port must be 1–65535, and a host that is already configured in any Maxspect entry aborts the flow.
+
+### Changing a controller's IP address
+
+Use **Settings → Devices & services → Maxspect Syna-G Local → ⋮ → Reconfigure**, pick the controller (when the entry holds several), and enter the new host/port. The new address is probed first; if a *different* controller (serial number) answers there, the change is refused (`wrong_device`). On success the entry is reloaded with the same entities.
+
+### Entity identity (v0.12.0+)
+
+Entities and devices are identified by the controller serial number (for example `MJ-L1B001349_light`, device identifier `MJ-L1B001349`) instead of its IP address, so a DHCP/IP change no longer creates new entities. On the first start of v0.12.0 the existing host-based registry entries (`<ip>_<key>`, device `<ip>`) are migrated in place after the first successful poll: entity IDs, custom names, areas and history are kept. The serial is also stored in the config entry. The migration is idempotent; a registry collision is logged and skipped. If a controller's serial cannot be read, it keeps host-based IDs (a warning is logged) and is migrated on a later start.
+
 ## Entities
 
 Entity IDs depend on Home Assistant's entity registry, but each configured controller exposes the following entity types.
@@ -314,6 +324,8 @@ Live-verified example:
 MODE=1 / resume auto: 000000041100000401
 ```
 
+The `other` extension attribute is exactly 255 bytes and the 12-byte ASCII serial (`MJ-…`) follows it immediately (live status payload: 575 = 4 + 1 + 3 + 567 bytes). The decoder only falls back to searching for the `MJ-` prefix when it is not at that offset (older captures had zero padding); lunar writes always send exactly 255 bytes (shorter blocks are zero-padded, longer ones rejected).
+
 The controller appears to run lunar/night output internally after the configured schedule reaches the all-zero evening point. The integration therefore exposes an inferred `lighting_phase` sensor using mode, device clock, and decoded schedule, because raw channel datapoints can still show the last daytime channel set during lunar output.
 
 ## Troubleshooting
@@ -345,7 +357,7 @@ Before publishing, also scan the repository for private hostnames, private IPs, 
 
 ## Compatibility
 
-- Home Assistant: `2024.6.0` or newer, as declared in `hacs.json`.
+- Home Assistant: `2024.11.0` or newer (reconfigure flow), as declared in `hacs.json`.
 - Installation type: HACS custom repository or manual custom component copy.
 - Network: local polling.
 

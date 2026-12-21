@@ -33,7 +33,7 @@ class MaxspectSpectrumPresetSelect(CoordinatorEntity[MaxspectCoordinator], Selec
     def __init__(self, coordinator: MaxspectCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_name = f"{coordinator.device_name} Spectrum preset"
-        self._attr_unique_id = f"{coordinator.host}_spectrum_preset"
+        self._attr_unique_id = coordinator.unique_id_for("spectrum_preset")
         self._selected_option: str | None = None
 
     def _current_channels(self) -> list[int] | None:
@@ -93,9 +93,4 @@ class MaxspectSpectrumPresetSelect(CoordinatorEntity[MaxspectCoordinator], Selec
 
     @property
     def device_info(self):
-        return {
-            "identifiers": {(DOMAIN, self.coordinator.host)},
-            "name": self.coordinator.device_name,
-            "manufacturer": "Maxspect",
-            "model": "Syna-G / Jump (Gizwits local)",
-        }
+        return self.coordinator.device_info

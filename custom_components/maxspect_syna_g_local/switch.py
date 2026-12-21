@@ -27,7 +27,7 @@ class MaxspectLunarEnabledSwitch(CoordinatorEntity[MaxspectCoordinator], SwitchE
     def __init__(self, coordinator: MaxspectCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_name = f"{coordinator.device_name} Lunar enabled"
-        self._attr_unique_id = f"{coordinator.host}_lunar_enabled_switch"
+        self._attr_unique_id = coordinator.unique_id_for("lunar_enabled_switch")
 
     @property
     def is_on(self) -> bool | None:
@@ -48,9 +48,4 @@ class MaxspectLunarEnabledSwitch(CoordinatorEntity[MaxspectCoordinator], SwitchE
 
     @property
     def device_info(self):
-        return {
-            "identifiers": {(DOMAIN, self.coordinator.host)},
-            "name": self.coordinator.device_name,
-            "manufacturer": "Maxspect",
-            "model": "Syna-G / Jump (Gizwits local)",
-        }
+        return self.coordinator.device_info

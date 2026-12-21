@@ -80,7 +80,7 @@ class MaxspectControlButton(CoordinatorEntity[MaxspectCoordinator], ButtonEntity
         super().__init__(coordinator)
         self.description = description
         self._attr_name = f"{coordinator.device_name} {description.label}"
-        self._attr_unique_id = f"{coordinator.host}_{description.key}"
+        self._attr_unique_id = coordinator.unique_id_for(description.key)
         self._attr_icon = description.icon
         self._attr_entity_category = description.entity_category
 
@@ -91,9 +91,4 @@ class MaxspectControlButton(CoordinatorEntity[MaxspectCoordinator], ButtonEntity
 
     @property
     def device_info(self):
-        return {
-            "identifiers": {(DOMAIN, self.coordinator.host)},
-            "name": self.coordinator.device_name,
-            "manufacturer": "Maxspect",
-            "model": "Syna-G / Jump (Gizwits local)",
-        }
+        return self.coordinator.device_info

@@ -1,0 +1,54 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add Maxspect Syna-G controller",
+        "description": "Enter the LAN address of the controller's Gizwits module.",
+        "data": {
+          "name": "Name",
+          "host": "Host",
+          "port": "Port"
+        }
+      },
+      "extra_device": {
+        "title": "Add another controller",
+        "data": {
+          "name": "Name",
+          "host": "Host",
+          "port": "Port"
+        }
+      },
+      "add_another": {
+        "title": "Add another controller?",
+        "data": {
+          "add_another": "Add another controller"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure controller",
+        "description": "Choose the controller whose address changed.",
+        "data": {
+          "device": "Controller"
+        }
+      },
+      "reconfigure_device": {
+        "title": "Reconfigure {name}",
+        "description": "Update the host and port of {name}. The entry is reloaded after a successful connection test.",
+        "data": {
+          "host": "Host",
+          "port": "Port"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the controller. Check the host/port and that it is online, then try again.",
+      "duplicate_host": "This controller was already added in this setup.",
+      "already_configured": "This host is already configured.",
+      "wrong_device": "A different controller (serial number) answered at this address."
+    },
+    "abort": {
+      "already_configured": "This controller is already configured.",
+      "reconfigure_successful": "Reconfiguration was successful."
+    }
+  }
+}

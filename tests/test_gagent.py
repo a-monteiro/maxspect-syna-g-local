@@ -35,6 +35,7 @@ from gagent import (  # noqa: E402
     labeled_channels_summary,
     manual_channel_updates,
     lunar_other_update,
+    normalize_other_block,
     spectrum_preset_updates,
     SPECTRUM_PRESETS,
     probe,
@@ -618,3 +619,66 @@ def test_control_raises_on_eof_before_ack_and_closes(fake_sockets):
     with pytest.raises(EOFError):
         control("192.0.2.1", {"MODE": 1}, timeout=1.0)
     assert created[0].closed and created[0].stream.closed
+
+
+# --- `other` extension block length (live: exactly 255 bytes, serial follows) ---
+
+STATUS_DATA_PREFIX = 4 + 1 + 3  # SN + P0 cmd + bitmap
+OTHER_OFFSET = 1 + 8 + 255 + 6 + 7 + 6  # flags, mode/channels/special, auto, display, quick, time
+
+
+def _live_layout_payload() -> bytes:
+    """Fixture capture re-laid-out as current firmware sends it (no pad before serial)."""
+
+    payload = read_frame(BytesIO(bytes.fromhex(LIVE_STATUS_FRAME_HEX))).payload
+    head, data = payload[:STATUS_DATA_PREFIX], payload[STATUS_DATA_PREFIX:]
+    serial_at = data.find(b"MJ-", OTHER_OFFSET)
+    rebuilt = data[: OTHER_OFFSET + 255] + data[serial_at:]
+    rebuilt = rebuilt.ljust(567, b"\x00")
+    return head + rebuilt
+
+
+def test_decode_live_layout_other_is_exactly_255_bytes(caplog):
+    payload = _live_layout_payload()
+    assert len(payload) == 575
+    assert payload[STATUS_DATA_PREFIX + OTHER_OFFSET + 255 :][:3] == b"MJ-"
+    with caplog.at_level("DEBUG", logger=gagent.__name__):
+        decoded = decode_maxspect_status_payload(payload)
+    assert len(bytes.fromhex(decoded["other"])) == 255
+    assert bytes.fromhex(decoded["other"])[0] == 25
+    assert decoded["serial_number"] == "MJ-L1B001349"
+    assert decoded["lunar_high_channels"] == [100, 100, 100]
+    assert "fallback" not in caplog.text
+
+
+def test_decode_padded_capture_uses_serial_fallback_and_trims_other(caplog):
+    payload = read_frame(BytesIO(bytes.fromhex(LIVE_STATUS_FRAME_HEX))).payload
+    with caplog.at_level("DEBUG", logger=gagent.__name__):
+        decoded = decode_maxspect_status_payload(payload)
+    assert decoded["serial_number"] == "MJ-L1B001349"
+    assert len(bytes.fromhex(decoded["other"])) == 255
+    assert "fallback" in caplog.text
+
+
+def test_short_other_block_is_zero_padded_to_255():
+    original = bytes.fromhex(decode_maxspect_status_payload(_live_layout_payload())["other"])
+    short = original[:30]
+    updated = lunar_other_update(short, enabled=False)["other"]
+    assert len(updated) == 255
+    assert updated[:10] == short[:10] and updated[10] == 0 and updated[11:30] == short[11:30]
+    assert updated[30:] == b"\x00" * 225
+    payload = build_control_payload({}, {"other": short}, serial=7)
+    assert len(payload) == 8 + 255
+    assert payload[8:] == short + b"\x00" * 225
+    assert normalize_other_block(original) == original
+
+
+def test_long_other_block_is_rejected():
+    original = bytes.fromhex(decode_maxspect_status_payload(_live_layout_payload())["other"])
+    too_long = original + b"\x00"
+    with pytest.raises(ValueError, match="at most 255"):
+        lunar_other_update(too_long, enabled=True)
+    with pytest.raises(ValueError, match="at most 255"):
+        build_control_payload({}, {"other": too_long})
+    with pytest.raises(ValueError, match="too short"):
+        build_control_payload({}, {"other": original[:25]})
