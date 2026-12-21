@@ -130,7 +130,7 @@ async def test_legacy_host_ids_migrate_to_serial_and_keep_entity_ids(hass, netwo
 
     # No host-based leftovers, no duplicated (_2) entities.
     snapshot = _entity_snapshot(hass, entry)
-    assert not [uid for uid in snapshot.values() if uid.startswith(("192.168.", "10."))]
+    assert not [uid for uid in snapshot.values() if uid.startswith(("192.0.2.", "192.168.", "10."))]
     assert not [eid for eid in snapshot if eid.endswith("_2") and "light_1" in eid]
     assert [d["serial"] for d in entry.data["devices"]] == [SERIAL_1, SERIAL_2]
 
@@ -369,9 +369,9 @@ async def test_reconfigure_errors_and_retry(hass, network):
     result = await hass.config_entries.flow.async_configure(flow_id, {"host": HOST_2, "port": 12416})
     assert result["errors"] == {"base": "already_configured"}
     # Offline address.
-    network.devices["192.168.2.91"] = FakeDevice("192.168.2.91", SERIAL_1)
-    network.devices["192.168.2.91"].online = False
-    result = await hass.config_entries.flow.async_configure(flow_id, {"host": "192.168.2.91", "port": 12416})
+    network.devices["192.0.2.91"] = FakeDevice("192.0.2.91", SERIAL_1)
+    network.devices["192.0.2.91"].online = False
+    result = await hass.config_entries.flow.async_configure(flow_id, {"host": "192.0.2.91", "port": 12416})
     assert result["errors"] == {"base": "cannot_connect"}
     # A different controller answers.
     network.devices["192.168.2.92"] = FakeDevice("192.168.2.92", "MJ-OTHER00001")
@@ -379,12 +379,12 @@ async def test_reconfigure_errors_and_retry(hass, network):
     assert result["errors"] == {"base": "wrong_device"}
     # Invalid port.
     with pytest.raises(vol.Invalid):
-        await hass.config_entries.flow.async_configure(flow_id, {"host": "192.168.2.91", "port": 70000})
+        await hass.config_entries.flow.async_configure(flow_id, {"host": "192.0.2.91", "port": 70000})
     # Retry succeeds.
-    network.devices["192.168.2.91"].online = True
-    result = await hass.config_entries.flow.async_configure(flow_id, {"host": "192.168.2.91", "port": 12416})
+    network.devices["192.0.2.91"].online = True
+    result = await hass.config_entries.flow.async_configure(flow_id, {"host": "192.0.2.91", "port": 12416})
     assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
-    assert entry.data["devices"][0]["host"] == "192.168.2.91"
+    assert entry.data["devices"][0]["host"] == "192.0.2.91"
 
 
 async def test_reconfigure_moves_host_based_ids_when_serial_unknown(hass, network):
