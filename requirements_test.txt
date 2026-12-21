@@ -1,2 +1,4 @@
-# Pins Home Assistant 2026.10.4 test harness (Python 3.14)
+# Test harness for Home Assistant 2026.10.4 (Python 3.14)
 pytest-homeassistant-custom-component==0.13.375
+# HA 2026.10.4 patches habluetooth.util.recover_adapter, removed in habluetooth 10
+habluetooth==9.0.0

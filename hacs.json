@@ -2,14 +2,5 @@
   "name": "Maxspect Syna-G Local",
   "content_in_root": false,
   "render_readme": true,
-  "domains": [
-    "binary_sensor",
-    "button",
-    "light",
-    "number",
-    "select",
-    "sensor",
-    "switch"
-  ],
   "homeassistant": "2024.11.0"
 }
